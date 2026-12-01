@@ -6,7 +6,8 @@ import json
 import unittest
 
 from app import create_app
-from app.engine import analyze
+from app import engine as engine_mod
+from app.engine import analyze, analyze_detail, analyze_summary
 
 EXPECTED = ["甲", "乙", "丙", "丁", "戊", "己"]
 # 实际轮序整体错位一位：片段起始实际由乙站一号位
@@ -270,6 +271,94 @@ class RotationMechanicsTest(unittest.TestCase):
         self.assertEqual(r["corrected"], {"our": 1, "opp": 2})
 
 
+class TwoPhaseAnalysisTest(unittest.TestCase):
+    """首轮提前停算（summary）与点开详情补算（detail）的两阶段行为。"""
+
+    def test_summary_ok_has_no_trace_and_detail_recomputes_trace(self):
+        s = analyze_summary(base_payload())
+        self.assertEqual(s["status"], "ok")
+        self.assertNotIn("trace", s)          # 首轮不做逐球补算
+        self.assertFalse(s["early_stopped"])
+        d = analyze_detail(base_payload())
+        self.assertEqual(d["status"], "ok")
+        self.assertEqual(d["corrected"], {"our": 1, "opp": 2})
+        self.assertEqual(len(d["trace"]), 5)  # 4 个记分段球 + 叫停球
+        self.assertEqual(s["candidates"], d["candidates"])
+
+    def test_summary_review_stops_after_two_distinct_pairs(self):
+        p = base_payload(
+            start_our=0, start_opp=0, end_our=6, end_opp=6,
+            first_server="opp",
+            rallies=[{"winner": "", "server": ""} for _ in range(12)],
+            stoppage_server="",
+        )
+        tried = []
+        original = engine_mod._run_dp
+
+        def counting(data, k):
+            tried.append(k)
+            return original(data, k)
+
+        engine_mod._run_dp = counting
+        try:
+            s = analyze_summary(p)
+            calls_summary = tried[:]
+        finally:
+            engine_mod._run_dp = original
+
+        self.assertEqual(s["status"], "review")
+        self.assertTrue(s["early_stopped"])
+        self.assertEqual(len(s["candidates"]), 2)          # 停算时恰好两组不同候选
+        self.assertLess(len(calls_summary), 13)            # 没跑完全部 13 个首错球号
+
+        d = analyze_detail(p)
+        full = analyze(p)
+        self.assertEqual(d["status"], "review")
+        self.assertFalse(d["early_stopped"])
+        self.assertEqual(d["candidates"], full["candidates"])  # 详情=全量枚举
+        self.assertGreater(len(d["candidates"]), 2)
+
+    def test_summary_conflict_must_run_all_ball_numbers(self):
+        p = base_payload()
+        p["rallies"][1]["server"] = "甲"
+        tried = []
+        original = engine_mod._run_dp
+
+        def counting(data, k):
+            tried.append(k)
+            return original(data, k)
+
+        engine_mod._run_dp = counting
+        try:
+            s = analyze_summary(p)
+        finally:
+            engine_mod._run_dp = original
+        self.assertEqual(s["status"], "conflict")
+        self.assertEqual(s["candidates"], [])
+        self.assertEqual(tried, [1, 2, 3, 4, 5])           # 证实无解须跑完全部球号
+
+    def test_summary_validation_error(self):
+        s = analyze_summary({"expected_order": []})
+        self.assertEqual(s["status"], "error")
+        self.assertFalse(s["early_stopped"])
+        self.assertEqual(s["candidates"], [])
+
+    def test_detail_recomputes_from_same_payload(self):
+        # 详情完全由请求里的录入补算，不依赖首轮结果
+        p = base_payload()
+        d = analyze_detail(p)
+        full = analyze(p)
+        self.assertEqual(d["trace"], full["trace"])
+        self.assertEqual(d["corrected"], full["corrected"])
+
+    def test_full_analyze_still_returns_complete_result(self):
+        r = analyze(base_payload())
+        for key in ("status", "errors", "candidates", "n_rallies",
+                    "start", "end", "corrected", "trace"):
+            self.assertIn(key, r)
+        self.assertIsNotNone(r["trace"])
+
+
 class WebLayerTest(unittest.TestCase):
     def setUp(self):
         self.app = create_app()
@@ -298,6 +387,61 @@ class WebLayerTest(unittest.TestCase):
                                 content_type="application/json")
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.get_json()["status"], "error")
+
+    def test_summary_endpoint_ok_without_trace(self):
+        resp = self.client.post("/api/analyze/summary",
+                                data=json.dumps(base_payload()),
+                                content_type="application/json")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "ok")
+        self.assertNotIn("trace", body)
+        self.assertEqual(body["corrected"], {"our": 1, "opp": 2})
+
+    def test_summary_endpoint_review_early_stopped(self):
+        p = base_payload(
+            start_our=0, start_opp=0, end_our=6, end_opp=6,
+            first_server="opp",
+            rallies=[{"winner": "", "server": ""} for _ in range(12)],
+            stoppage_server="",
+        )
+        resp = self.client.post("/api/analyze/summary",
+                                data=json.dumps(p),
+                                content_type="application/json")
+        body = resp.get_json()
+        self.assertEqual(body["status"], "review")
+        self.assertTrue(body["early_stopped"])
+        self.assertGreaterEqual(len(body["candidates"]), 2)
+
+    def test_detail_endpoint_returns_full_candidates_or_trace(self):
+        # 可改判：详情带逐球推演
+        resp = self.client.post("/api/analyze/detail",
+                                data=json.dumps(base_payload()),
+                                content_type="application/json")
+        body = resp.get_json()
+        self.assertEqual(body["status"], "ok")
+        self.assertTrue(body["trace"])
+
+        # 待复核：详情给全部候选且与完整接口一致
+        p = base_payload(
+            start_our=0, start_opp=0, end_our=6, end_opp=6,
+            first_server="opp",
+            rallies=[{"winner": "", "server": ""} for _ in range(12)],
+            stoppage_server="",
+        )
+        d = self.client.post("/api/analyze/detail", data=json.dumps(p),
+                             content_type="application/json").get_json()
+        f = self.client.post("/api/analyze", data=json.dumps(p),
+                             content_type="application/json").get_json()
+        self.assertEqual(d["status"], "review")
+        self.assertEqual(d["candidates"], f["candidates"])
+
+    def test_new_endpoints_bad_body(self):
+        for url in ("/api/analyze/summary", "/api/analyze/detail"):
+            resp = self.client.post(url, data="not-json",
+                                    content_type="application/json")
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(resp.get_json()["status"], "error")
 
     def test_form_post_and_repopulate(self):
         p = base_payload()

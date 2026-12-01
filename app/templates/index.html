@@ -37,10 +37,12 @@
          font-size:15px; cursor:pointer; }
   .btn-primary { background:var(--blue); color:#fff; }
   .btn-ghost { background:#eef2f7; color:var(--ink); padding:6px 12px; font-size:13px; }
+  .btn-retry { background:#fee2e2; color:var(--red); padding:6px 14px; font-size:13px; }
   .result { border-radius:10px; padding:16px 20px; margin-bottom:20px; }
   .result.ok { background:#ecfdf3; border:1px solid #86efac; }
   .result.review { background:#fffbeb; border:1px solid #fcd34d; }
   .result.conflict, .result.error { background:#fef2f2; border:1px solid #fca5a5; }
+  .result.network { background:#f8fafc; border:1px solid var(--line); }
   .result h2 { margin:0 0 8px; font-size:17px; border:0; }
   .badge { display:inline-block; padding:2px 10px; border-radius:999px;
            font-size:12px; font-weight:600; margin-left:8px; vertical-align:middle; }
@@ -58,6 +60,17 @@
   details { margin-top:10px; }
   summary { cursor:pointer; font-weight:600; font-size:14px; }
   .trace td.wrong-cell { background:#fef2f2; }
+  .detail-box { margin-top:12px; border-top:1px dashed var(--line); padding-top:12px; }
+  .detail-status { font-size:13px; color:var(--muted); margin:8px 0; }
+  .spinner { display:inline-block; width:13px; height:13px; margin-right:6px;
+             vertical-align:-2px; border:2px solid #c7d2fe;
+             border-top-color:var(--blue); border-radius:50%;
+             animation:spin 0.9s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .retry-note { color:var(--red); font-size:13px; margin:6px 0; }
+  .early-tag { display:inline-block; font-size:12px; color:var(--amber);
+               background:#fef3c7; border:1px solid #fcd34d; border-radius:6px;
+               padding:1px 8px; margin-left:6px; }
 </style>
 </head>
 <body>
@@ -103,10 +116,10 @@
       <div>
         <label>片段起始比分（本队 : 对方）</label>
         <div class="score-line">
-          <input type="number" min="0" max="23" name="start_our"
+          <input type="number" min="0" max="23" name="start_our" id="start_our"
                  value="{{ form.start_our if form and form.start_our is not none else '' }}">
           <span>:</span>
-          <input type="number" min="0" max="23" name="start_opp"
+          <input type="number" min="0" max="23" name="start_opp" id="start_opp"
                  value="{{ form.start_opp if form and form.start_opp is not none else '' }}">
         </div>
       </div>
@@ -176,11 +189,14 @@
     </datalist>
   </section>
 
-  <button type="submit" class="btn btn-primary">核对并给出结论</button>
+  <button type="submit" class="btn btn-primary" id="submit-btn">核对并给出结论</button>
+  <span class="muted" id="submit-hint" style="margin-left:10px"></span>
 </form>
 
+<div id="js-result" aria-live="polite"></div>
+
 {% if result %}
-<section class="result {{ result.status }}" style="margin-top:24px">
+<section class="result {{ result.status }}" id="ssr-result" style="margin-top:24px">
   <h2>核对结论
     {% if result.status == 'ok' %}<span class="badge ok">可改判</span>
     {% elif result.status == 'review' %}<span class="badge review">待复核</span>
@@ -313,19 +329,286 @@
     if (n > 40) { alert('片段最多 40 个已记分回合。'); return; }
     buildRows(n);
   });
-  document.getElementById('main-form').addEventListener('submit', function (e) {
+
+  /* ---------- 异步两阶段：首轮停算结论，点开详情再补算 ---------- */
+  var resultBox = document.getElementById('js-result');
+  var ssrResult = document.getElementById('ssr-result');
+  var form = document.getElementById('main-form');
+  var hint = document.getElementById('submit-hint');
+  var verdictSeq = 0;        // 每次提交自增：旧响应作废，新结论只显示自己的详情
+  var detailCtrl = null;     // 详情请求的 AbortController，新提交时中止旧详情
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function collectPayload() {
+    var fd = new FormData(form);
+    var payload = {
+      expected_order: [], actual_order: [], rallies: []
+    };
+    for (var i = 1; i <= 6; i++) {
+      payload.expected_order.push((fd.get('expected_' + i) || '').trim());
+      payload.actual_order.push((fd.get('actual_' + i) || '').trim());
+    }
+    ['start_our', 'start_opp', 'end_our', 'end_opp'].forEach(function (k) {
+      var v = (fd.get(k) || '').trim();
+      payload[k] = v === '' ? null : parseInt(v, 10);
+    });
+    payload.first_server = (fd.get('first_server') || '').trim();
+    payload.stoppage_server = (fd.get('stoppage_server') || '').trim();
+    var rows = parseInt(fd.get('row_count') || '0', 10) || 0;
+    for (var r = 1; r <= rows; r++) {
+      payload.rallies.push({
+        winner: (fd.get('winner_' + r) || '').trim(),
+        server: (fd.get('server_' + r) || '').trim()
+      });
+    }
+    return payload;
+  }
+
+  function postJson(url, payload, signal) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: signal
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) {
+          var msg = (body && body.errors && body.errors.length)
+            ? body.errors.join('；') : ('服务端返回 ' + resp.status);
+          throw new Error(msg);
+        }
+        return body;
+      });
+    });
+  }
+
+  function badge(status) {
+    var map = {
+      ok: ['ok', '可改判'], review: ['review', '待复核'],
+      conflict: ['conflict', '线索冲突'], error: ['error', '录入有误']
+    };
+    var m = map[status] || ['error', status];
+    return '<span class="badge ' + m[0] + '">' + m[1] + '</span>';
+  }
+
+  function ballLabel(ball, n) {
+    return ball === n + 1 ? '叫停球（第 ' + ball + ' 球）' : '第 ' + ball + ' 球';
+  }
+
+  function candidatePills(candidates, n) {
+    return candidates.map(function (c) {
+      return '<span class="pill">首错球号 ' + esc(ballLabel(c.first_wrong_ball, n)) +
+        ' → 撤 ' + esc(c.withdraw) + ' 分' +
+        (c.paths ? '（相容推演 ' + esc(c.paths) + ' 条）' : '') + '</span>';
+    }).join('');
+  }
+
+  function traceTable(trace, n, firstWrong) {
+    var rows = trace.map(function (t) {
+      var note = '';
+      if (t.stoppage) note = '叫停球，对方加 1 分';
+      else if (t.wrong && t.ball === firstWrong) note = '首次错发';
+      else if (t.wrong) note = '错发后回合';
+      return '<tr class="' + (t.wrong ? 'wrong-cell' : '') + '">' +
+        '<td>' + esc(t.ball) + (t.stoppage ? '（叫停球）' : '') + '</td>' +
+        '<td>' + (t.serve_side === 'our' ? '本队' : '对方') + '</td>' +
+        '<td>' + esc(t.expected_server || '—') + '</td>' +
+        '<td>' + esc(t.actual_server || '—') + '</td>' +
+        '<td class="' + (t.wrong ? 'wrong-yes' : 'wrong-no') + '">' +
+          (t.wrong ? '错发' : '正常') + '</td>' +
+        '<td>' + (t.winner === 'our' ? '本队'
+          : t.winner === 'opp' ? '对方' : '不计原分') + '</td>' +
+        '<td>' + (note || '&nbsp;') + '</td></tr>';
+    }).join('');
+    return '<div class="table-wrap"><table class="trace"><thead><tr>' +
+      '<th>球号</th><th>发球方</th><th>应执行发球员</th><th>实际发球员</th>' +
+      '<th>是否错发</th><th>该球胜方</th><th>说明</th></tr></thead><tbody>' +
+      rows + '</tbody></table></div>';
+  }
+
+  function renderVerdict(seq, payload, summary) {
+    if (seq !== verdictSeq) return;  // 已有更新的提交：旧结论不渲染
+    if (ssrResult) ssrResult.style.display = 'none';
+    var n = summary.n_rallies;
+    var html = '<section class="result ' + esc(summary.status) + '"><h2>核对结论' +
+      badge(summary.status);
+    if (summary.early_stopped) {
+      html += '<span class="early-tag">首轮提前停算</span>';
+    }
+    html += '</h2>';
+
+    if (summary.status === 'error' || summary.status === 'conflict') {
+      html += '<ul class="err">' + summary.errors.map(function (e) {
+        return '<li>' + esc(e) + '</li>';
+      }).join('') + '</ul>';
+      if (summary.status === 'conflict') {
+        html += '<p class="muted">已保留全部录入内容并撤下旧结论，请核对原始记录后重新提交。</p>';
+      }
+      resultBox.innerHTML = html + '</section>';
+      return;
+    }
+
+    if (summary.status === 'review') {
+      html += '<p>' + esc(summary.errors[0]) + '</p>';
+      if (summary.early_stopped) {
+        html += '<p class="muted">首轮推演找到两组不同且相容的候选后即停止，' +
+          '当前仅列触发停算的候选；点开详情可按本次录入补算全部候选。</p>';
+      } else {
+        html += '<p>相容的（首错球号 → 撤分数）组合：</p>';
+      }
+      html += '<div>' + candidatePills(summary.candidates, n) + '</div>';
+      html += detailBoxHtml(seq, payload, 'review');
+      resultBox.innerHTML = html + '</section>';
+      return;
+    }
+
+    // ok：先给改判比分，逐球推演等点开详情再补算
+    var c = summary.candidates[0];
+    html += '<p>首次错发球号：<strong>' + esc(ballLabel(c.first_wrong_ball, n)) +
+      '</strong>｜应撤本队原分：<strong>' + esc(c.withdraw) + '</strong> 分</p>';
+    html += '<p>原截止比分 <span class="big-score">' + esc(summary.end.our) + ' : ' +
+      esc(summary.end.opp) + '</span> → 改判比分 ' +
+      '<span class="big-score" style="color:var(--green)">' +
+      esc(summary.corrected.our) + ' : ' + esc(summary.corrected.opp) +
+      '</span>（本队撤 ' + esc(c.withdraw) + ' 分，对方叫停球加 1 分）</p>';
+    html += detailBoxHtml(seq, payload, 'ok');
+    resultBox.innerHTML = html + '</section>';
+  }
+
+  function detailBoxHtml(seq, payload, kind) {
+    var label = kind === 'review'
+      ? '点开详情：按本次录入补算全部候选'
+      : '点开详情：按本次录入补算一条可复算该裁定的逐球推演';
+    return '<div class="detail-box" id="detail-box" data-seq="' + seq + '" data-kind="' +
+      kind + '"><button type="button" class="btn btn-ghost" id="detail-open">' +
+      label + '</button><div id="detail-content"></div></div>';
+  }
+
+  function loadDetail(seq, payload) {
+    var box = document.getElementById('detail-box');
+    var content = document.getElementById('detail-content');
+    if (!box || seq !== verdictSeq) return;
+    var kind = box.getAttribute('data-kind');
+    var openBtn = document.getElementById('detail-open');
+    if (openBtn) openBtn.disabled = true;
+    content.innerHTML = '<p class="detail-status"><span class="spinner"></span>详情补算中…' +
+      '（此时仍可直接修改录入并重新提交更正）</p>';
+
+    if (detailCtrl) detailCtrl.abort();
+    detailCtrl = ('AbortController' in window) ? new AbortController() : null;
+    postJson('/api/analyze/detail', payload, detailCtrl ? detailCtrl.signal : undefined)
+      .then(function (detail) {
+        if (seq !== verdictSeq || !document.getElementById('detail-box')) return;
+        renderDetail(seq, payload, kind, detail);
+      })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;  // 被新提交取代，属正常
+        if (seq !== verdictSeq || !document.getElementById('detail-box')) return;
+        content.innerHTML = '<p class="retry-note">详情加载失败：' + esc(err.message) +
+          '。核对结论仍保留在上方。</p><button type="button" class="btn btn-retry" ' +
+          'id="detail-retry">重试加载详情</button>';
+        if (openBtn) openBtn.disabled = false;
+        document.getElementById('detail-retry').addEventListener('click', function () {
+          loadDetail(seq, payload);
+        });
+      });
+  }
+
+  function renderDetail(seq, payload, kind, detail) {
+    var content = document.getElementById('detail-content');
+    if (detail.status === 'error' || detail.status === 'conflict') {
+      // 补算与首轮结论不一致（理论上不应发生）：只更新本详情区，结论区不动
+      content.innerHTML = '<p class="retry-note">详情补算返回“' +
+        esc(detail.status) + '”，与首轮核对结论不一致，请重试或核对录入。</p>' +
+        '<button type="button" class="btn btn-retry" id="detail-retry">重试加载详情</button>';
+      document.getElementById('detail-retry').addEventListener('click', function () {
+        loadDetail(seq, payload);
+      });
+      var ob = document.getElementById('detail-open');
+      if (ob) ob.disabled = false;
+      return;
+    }
+    var html = '';
+    if (kind === 'review') {
+      if (detail.status !== 'review') {
+        content.innerHTML = '<p class="retry-note">详情补算状态与首轮结论不一致，请重试。</p>';
+        return;
+      }
+      html = '<p class="detail-status">全部相容的（首错球号 → 撤分数）候选共 ' +
+        detail.candidates.length + ' 组：</p><div>' +
+        candidatePills(detail.candidates, detail.n_rallies) + '</div>';
+    } else {
+      if (detail.status !== 'ok' || !detail.trace) {
+        content.innerHTML = '<p class="retry-note">详情补算状态与首轮结论不一致，请重试。</p>';
+        return;
+      }
+      html = '<p class="detail-status">以下逐球推演按本次录入补算，可逐球复算该裁定：</p>' +
+        traceTable(detail.trace, detail.n_rallies, detail.candidates[0].first_wrong_ball);
+    }
+    content.innerHTML = html;
+  }
+
+  resultBox.addEventListener('click', function (e) {
+    if (!e.target || e.target.id !== 'detail-open') return;
+    var box = document.getElementById('detail-box');
+    var seq = parseInt(box.getAttribute('data-seq'), 10);
+    loadDetail(seq, lastPayloads[seq]);
+  });
+
+  var lastPayloads = {};
+
+  function submitVerdict(payload) {
+    var seq = ++verdictSeq;
+    if (detailCtrl) { detailCtrl.abort(); detailCtrl = null; }  // 旧详情作废，不阻塞新结论
+    lastPayloads[seq] = payload;
+    hint.textContent = '首轮推演中…';
+    resultBox.innerHTML = '<section class="result network"><h2>核对结论' +
+      '<span class="badge review">推演中</span></h2>' +
+      '<p class="detail-status"><span class="spinner"></span>正在枚举相容推演，' +
+      '找到两组不同候选即提前停算…</p></section>';
+
+    postJson('/api/analyze/summary', payload)
+      .then(function (summary) {
+        if (seq !== verdictSeq) return;
+        hint.textContent = '';
+        renderVerdict(seq, payload, summary);
+      })
+      .catch(function (err) {
+        if (seq !== verdictSeq) return;
+        hint.textContent = '';
+        resultBox.innerHTML = '<section class="result network"><h2>核对结论' +
+          '<span class="badge error">请求失败</span></h2>' +
+          '<p class="retry-note">首轮核对请求失败：' + esc(err.message) +
+          '。录入内容已保留，可重试。</p>' +
+          '<button type="button" class="btn btn-retry" id="verdict-retry">重试核对</button>' +
+          '</section>';
+        document.getElementById('verdict-retry').addEventListener('click', function () {
+          submitVerdict(payload);
+        });
+      });
+  }
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
     var so = intVal('start_our'), sp = intVal('start_opp');
     var eo = intVal('end_our'), ep = intVal('end_opp');
     if ([so, sp, eo, ep].some(function (v) { return v === null; })) {
-      e.preventDefault(); alert('请先完整填写起始与截止比分。'); return;
+      alert('请先完整填写起始与截止比分。'); return;
     }
     var n = (eo - so) + (ep - sp);
     var body = document.getElementById('rally-body');
     if (body.querySelectorAll('tr').length !== n) {
-      e.preventDefault();
       alert('逐球行数（' + body.querySelectorAll('tr').length +
         '）与比分差（' + n + '）不一致，请先点“按比分生成回合行”。');
+      return;
     }
+    // 详情加载中也允许提交：不 disable 任何控件，直接发起新一轮核对
+    submitVerdict(collectPayload());
   });
 })();
 </script>

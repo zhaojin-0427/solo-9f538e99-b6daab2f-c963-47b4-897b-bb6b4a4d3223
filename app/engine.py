@@ -278,36 +278,45 @@ def _reconstruct(data: dict, k: int):
     return trace
 
 
-def analyze(payload: dict) -> dict:
-    """主入口：校验并枚举所有相容推演，输出核对结论。"""
-    data, errors = validate_payload(payload)
-    if errors:
-        return {"status": "error", "errors": errors, "candidates": []}
+def _fold_survivors(data: dict, k: int, pair_paths: dict) -> None:
+    """把首错球 k 的相容终止状态并入 (首错球号, 撤分数) -> 推演路径数。"""
+    survivors = _run_dp(data, k)
+    for _rot, our_pre in survivors:
+        withdraw = data["total_our"] - our_pre
+        pair = (k, withdraw)
+        pair_paths[pair] = pair_paths.get(pair, 0) + 1
 
-    n = data["n"]
+
+def _enumerate_candidates(data: dict) -> list[Candidate]:
+    """全量枚举所有相容推演，返回全部候选（首错球号, 撤分数, 路径数）。"""
     candidates: list[Candidate] = []
-    for k in range(1, n + 2):  # 1..n 记分段，n+1 叫停球
-        survivors = _run_dp(data, k)
-        if not survivors:
-            continue
-        withdraw_values = {}
-        for _rot, our_pre in survivors:
-            withdraw = data["total_our"] - our_pre
-            withdraw_values.setdefault(withdraw, 0)
-            withdraw_values[withdraw] += 1
-        for withdraw, paths in sorted(withdraw_values.items()):
-            candidates.append(Candidate(k, withdraw, paths))
+    for k in range(1, data["n"] + 2):  # 1..n 记分段，n+1 叫停球
+        pair_paths: dict = {}
+        _fold_survivors(data, k, pair_paths)
+        for (ball, withdraw), paths in sorted(pair_paths.items()):
+            candidates.append(Candidate(ball, withdraw, paths))
+    return candidates
 
-    result = {
+
+def _base_result(data: dict, candidates: list[Candidate], early_stopped: bool) -> dict:
+    return {
         "status": "conflict",
         "errors": [],
         "candidates": [c.__dict__ for c in candidates],
-        "n_rallies": n,
+        "early_stopped": early_stopped,
+        "n_rallies": data["n"],
         "start": {"our": data["start_our"], "opp": data["start_opp"]},
         "end": {"our": data["end_our"], "opp": data["end_opp"]},
         "corrected": None,
-        "trace": None,
     }
+
+
+def _conclude(data: dict, candidates: list[Candidate], early_stopped: bool,
+              with_trace: bool) -> dict:
+    """按候选数量给结论：无候选冲突、唯一可改判、多组待复核。"""
+    result = _base_result(data, candidates, early_stopped)
+    if with_trace:
+        result["trace"] = None
 
     if not candidates:
         result["status"] = "conflict"
@@ -321,16 +330,66 @@ def analyze(payload: dict) -> dict:
     distinct_withdraw = {c.withdraw for c in candidates}
     if len(distinct_balls) == 1 and len(distinct_withdraw) == 1:
         chosen = candidates[0]
-        k, withdraw = chosen.first_wrong_ball, chosen.withdraw
         result["status"] = "ok"
         result["corrected"] = {
-            "our": data["end_our"] - withdraw,
+            "our": data["end_our"] - chosen.withdraw,
             "opp": data["end_opp"] + 1,
         }
-        result["trace"] = _reconstruct(data, k)
+        if with_trace:
+            result["trace"] = _reconstruct(data, chosen.first_wrong_ball)
     else:
         result["status"] = "review"
         result["errors"] = [
             "存在多种相容推演，首错球号或撤分数不唯一，标记为待复核。"
         ]
+    return result
+
+
+def analyze_summary(payload: dict) -> dict:
+    """首轮推演：找到两组不同且相容的（首错球号, 撤分数）即提前停算。
+
+    与 analyze 的区别：不做逐球补算（响应不含 trace），待复核时只带
+    触发停算的候选；是否唯一/冲突仍须跑完全部首错球号才能证实。
+    """
+    data, errors = validate_payload(payload)
+    if errors:
+        return {
+            "status": "error", "errors": errors, "candidates": [],
+            "early_stopped": False,
+        }
+
+    pair_paths: dict = {}
+    early_stopped = False
+    for k in range(1, data["n"] + 2):  # 1..n 记分段，n+1 叫停球
+        _fold_survivors(data, k, pair_paths)
+        if len(pair_paths) >= 2:
+            early_stopped = True
+            break
+
+    candidates = [
+        Candidate(ball, withdraw, paths)
+        for (ball, withdraw), paths in sorted(pair_paths.items())
+    ]
+    return _conclude(data, candidates, early_stopped, with_trace=False)
+
+
+def analyze_detail(payload: dict) -> dict:
+    """详情补算：按得出该结论的那次录入，全量枚举并（可改判时）补一条逐球推演。"""
+    data, errors = validate_payload(payload)
+    if errors:
+        return {
+            "status": "error", "errors": errors, "candidates": [],
+            "early_stopped": False, "trace": None,
+        }
+    return _conclude(data, _enumerate_candidates(data), False, with_trace=True)
+
+
+def analyze(payload: dict) -> dict:
+    """主入口：校验并枚举所有相容推演，一次返回完整核对结论（含逐球推演）。"""
+    data, errors = validate_payload(payload)
+    if errors:
+        # 完整接口保持历史响应形状：不附带两阶段才有的 early_stopped 字段
+        return {"status": "error", "errors": errors, "candidates": []}
+    result = _conclude(data, _enumerate_candidates(data), False, with_trace=True)
+    result.pop("early_stopped", None)
     return result

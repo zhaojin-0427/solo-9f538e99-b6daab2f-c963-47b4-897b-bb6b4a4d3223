@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from flask import Flask, jsonify, render_template, request
 
-from .engine import analyze
+from .engine import analyze, analyze_detail, analyze_summary
 
 
 def _to_int(value):
@@ -67,6 +67,25 @@ def create_app() -> Flask:
             return jsonify({"status": "error",
                             "errors": ["请求体须为 JSON"], "candidates": []}), 400
         return jsonify(analyze(payload))
+
+    @app.post("/api/analyze/summary")
+    def api_summary():
+        # 首轮：找到两组不同且相容的候选即提前停算，不含逐球推演
+        payload = request.get_json(silent=True)
+        if payload is None:
+            return jsonify({"status": "error", "errors": ["请求体须为 JSON"],
+                            "candidates": [], "early_stopped": False}), 400
+        return jsonify(analyze_summary(payload))
+
+    @app.post("/api/analyze/detail")
+    def api_detail():
+        # 详情：点开时按该次录入全量补算；待复核给全部候选，可改判给逐球推演
+        payload = request.get_json(silent=True)
+        if payload is None:
+            return jsonify({"status": "error", "errors": ["请求体须为 JSON"],
+                            "candidates": [], "early_stopped": False,
+                            "trace": None}), 400
+        return jsonify(analyze_detail(payload))
 
     @app.get("/healthz")
     def healthz():
